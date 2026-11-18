@@ -144,7 +144,6 @@ public class GuiApp extends Application {
     }
 
     private void initializeSimulation(MemoryMode mode) throws URISyntaxException {
-        String file_separator = System.getProperty("file.separator");
         FileLogger.log("GUI: Initializing Simulation Hardware in " + mode + " mode...");
 
         computer = new RV32Computer(1024 * 1024 * 8, Integer.MAX_VALUE, mode);

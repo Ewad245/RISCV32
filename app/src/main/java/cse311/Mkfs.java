@@ -1,13 +1,17 @@
 package cse311;
 
-import cse311.Constants.OSConstants;
 import cse311.kernel.fs.*;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Comparator;
 
 /**
  * Mkfs: Generates the xv6-compatible fs.img.
@@ -39,18 +43,67 @@ public class Mkfs {
 
     // Static inode allocator counter
     static int nextInode = 1;
+    static int filesAdded;
+    static int dirsAdded;
+
+    private static Path resolveResourceBase() {
+        Path direct = Paths.get("src", "main", "resources");
+        if (Files.isDirectory(direct)) {
+            return direct;
+        }
+        return Paths.get("app", "src", "main", "resources");
+    }
+
+    private static boolean hasUserPrograms(File dir) {
+        if (!dir.exists() || !dir.isDirectory()) {
+            return false;
+        }
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return false;
+        }
+        for (File file : files) {
+            if (file.getName().startsWith(".")) {
+                continue;
+            }
+            if (file.isFile() || (file.isDirectory() && hasUserPrograms(file))) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static void main(String[] args) throws Exception {
-        // 1. Setup paths
-        String fsPath = "app" + OSConstants.file_seperator + "src" + OSConstants.file_seperator + "main"
-                + OSConstants.file_seperator + "resources" + OSConstants.file_seperator + "fs.img";
-        File userDir = new File("app" + OSConstants.file_seperator + "src" + OSConstants.file_seperator + "main"
-                + OSConstants.file_seperator +
-                "resources" + OSConstants.file_seperator + "user_programs");
+        freeblock = datastart;
+        nextInode = 1;
+        filesAdded = 0;
+        dirsAdded = 0;
+
+        Path resourceBase = resolveResourceBase();
+        Path fsPath = args.length >= 1 ? Paths.get(args[0]) : resourceBase.resolve("fs.img");
+        Path userPath = args.length >= 2 ? Paths.get(args[1]) : resourceBase.resolve("user_programs");
+        File userDir = userPath.toFile();
+
+        boolean hasPrograms = hasUserPrograms(userDir);
+        if (!hasPrograms) {
+            System.err.println("========================================================================");
+            System.err.println("[Mkfs] WARNING: No user programs found in: " + userDir.getAbsolutePath());
+            System.err.println("User executables appear missing or empty (gitignored).");
+            System.err.println("Build them from C source (e.g. C_Library) and re-run mkfs.");
+            System.err.println("========================================================================");
+            if (Files.exists(fsPath)) {
+                System.err.println("[Mkfs] Preserving existing disk image: " + fsPath.toAbsolutePath());
+                return;
+            }
+        }
+
+        if (fsPath.getParent() != null) {
+            Files.createDirectories(fsPath.getParent());
+        }
 
         System.out.println("Creating " + fsPath + " with blocks=" + NBLOCKS);
 
-        try (RandomAccessFile disk = new RandomAccessFile(fsPath, "rw")) {
+        try (RandomAccessFile disk = new RandomAccessFile(fsPath.toFile(), "rw")) {
             // Zero out the disk first
             disk.setLength(0);
             disk.setLength((long) NBLOCKS * BSIZE);
@@ -67,10 +120,8 @@ public class Mkfs {
             appendDir(disk, rootInum, new DirectoryEntry(rootInum, ".."));
 
             // 4. Scan for binaries/directories and recursively add them
-            if (userDir.exists() && userDir.isDirectory()) {
+            if (hasPrograms) {
                 importDirectoryContents(disk, rootInum, userDir);
-            } else {
-                System.out.println("Warning: No user_programs directory found at " + userDir.getAbsolutePath());
             }
 
             // 5. Write the final free block bitmap
@@ -83,7 +134,12 @@ public class Mkfs {
             disk.seek((long) bmapstart * BSIZE);
             disk.write(bitmap);
 
-            System.out.println("File System created successfully.");
+            int usedInodes = nextInode - 1;
+            int pctBlocks = (freeblock * 100) / NBLOCKS;
+            System.out.println("File System created successfully: "
+                    + filesAdded + " file(s), " + dirsAdded + " dir(s), "
+                    + "inodes " + usedInodes + "/" + NINODES + ", "
+                    + "blocks " + freeblock + "/" + NBLOCKS + " (" + pctBlocks + "%).");
         }
     }
 
@@ -94,31 +150,40 @@ public class Mkfs {
         if (files == null) {
             return;
         }
+        Arrays.sort(files, Comparator.comparing(File::getName));
 
         for (File file : files) {
-            if (file.getName().startsWith(".")) {
+            String name = file.getName();
+            if (name.startsWith(".")) {
                 continue;
             }
 
+            if (name.getBytes(StandardCharsets.UTF_8).length > DirectoryEntry.DIRSIZ) {
+                System.err.println("[Mkfs] WARNING: '" + name + "' exceeds " + DirectoryEntry.DIRSIZ
+                        + " bytes and will be truncated in fs.img.");
+            }
+
             if (file.isDirectory()) {
-                System.out.println("Creating directory: " + file.getName());
+                System.out.println("Creating directory: " + name);
 
                 int subDirInum = ialloc(disk, Inode.T_DIR);
                 appendDir(disk, subDirInum, new DirectoryEntry(subDirInum, "."));
                 appendDir(disk, subDirInum, new DirectoryEntry(parentInum, ".."));
 
-                DirectoryEntry de = new DirectoryEntry(subDirInum, file.getName());
+                DirectoryEntry de = new DirectoryEntry(subDirInum, name);
                 appendDir(disk, parentInum, de);
+                dirsAdded++;
 
                 importDirectoryContents(disk, subDirInum, file);
             } else if (file.isFile()) {
-                System.out.println("Copying file: " + file.getName());
+                System.out.println("Copying file: " + name + " (" + file.length() + " bytes)");
 
                 int fileInum = ialloc(disk, Inode.T_FILE);
                 writeFileContent(disk, fileInum, file);
 
-                DirectoryEntry de = new DirectoryEntry(fileInum, file.getName());
+                DirectoryEntry de = new DirectoryEntry(fileInum, name);
                 appendDir(disk, parentInum, de);
+                filesAdded++;
             }
         }
     }
@@ -141,6 +206,9 @@ public class Mkfs {
      * Allocates a new inode on disk and returns its number.
      */
     private static int ialloc(RandomAccessFile disk, short type) throws Exception {
+        if (nextInode >= NINODES) {
+            throw new IllegalStateException("Out of inodes (max " + NINODES + ")!");
+        }
         int inum = nextInode++;
 
         Inode ip = new Inode();

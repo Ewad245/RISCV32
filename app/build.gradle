@@ -67,6 +67,22 @@ application {
     mainClass = 'cse311.gui.GuiApp'
 }
 
+tasks.register('mkfs', JavaExec) {
+    group = 'build'
+    description = 'Builds fs.img from src/main/resources/user_programs using cse311.Mkfs.'
+    dependsOn tasks.named('compileJava')
+    // Exclude processResources output from classpath to avoid a circular dependency
+    classpath = files(tasks.named('compileJava')) + configurations.runtimeClasspath
+    mainClass = 'cse311.Mkfs'
+    inputs.dir('src/main/resources/user_programs').optional()
+    outputs.file('src/main/resources/fs.img')
+    args 'src/main/resources/fs.img', 'src/main/resources/user_programs'
+}
+
+tasks.named('processResources') {
+    dependsOn tasks.named('mkfs')
+}
+
 tasks.named('test') {
     // Use JUnit Platform for unit tests.
     useJUnitPlatform()

@@ -17,14 +17,13 @@ import cse311.Constants.OSConstants;
         "PMD.CloseResource"
 })
 public class FileLogger {
+    private static final String LOG_DIR = "LogFiles";
+
     private static Path resolveLogPath(String filename) {
-        if (Files.isDirectory(Paths.get("LogFiles"))) {
-            return Paths.get("LogFiles", filename);
+        if (!Files.isDirectory(Paths.get(LOG_DIR)) && Files.isDirectory(Paths.get("..", LOG_DIR))) {
+            return Paths.get("..", LOG_DIR, filename);
         }
-        if (Files.isDirectory(Paths.get("..", "LogFiles"))) {
-            return Paths.get("..", "LogFiles", filename);
-        }
-        return Paths.get("LogFiles", filename);
+        return Paths.get(LOG_DIR, filename);
     }
 
     private static Path path = resolveLogPath("log.txt");
@@ -57,7 +56,7 @@ public class FileLogger {
         // Fallback to temp directory if default path failed (e.g. Docker root permission restrictions)
         if (!success) {
             String fileName = logPath.getFileName().toString();
-            logPath = Paths.get(System.getProperty("java.io.tmpdir"), "LogFiles", fileName);
+            logPath = Paths.get(System.getProperty("java.io.tmpdir"), LOG_DIR, fileName);
             try {
                 if (logPath.getParent() != null) {
                     Files.createDirectories(logPath.getParent());

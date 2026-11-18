@@ -257,15 +257,14 @@ public class MainController implements Initializable {
             PlatformEnvironment.getManager().showInfoAlert("Success", "Scheduler Loaded", 
                 "Successfully loaded and activated: " + customScheduler.getClass().getSimpleName(), 
                 btnPause.getScene().getWindow());
-        } catch (Throwable t) {
-            FileLogger.log(FileLogger.LogLevel.ERROR, "Failed to load scheduler plugin: " + t.getMessage());
-            FileLogger.log(t);
+        } catch (Exception e) {
+            FileLogger.log(FileLogger.LogLevel.ERROR, "Failed to load scheduler plugin: " + e.getMessage());
+            FileLogger.log(e);
             PlatformEnvironment.getManager().showErrorAlert("Error", "Failed to Load Scheduler", 
-                "Error: " + t.getMessage(), btnPause.getScene().getWindow());
+                "Error: " + e.getMessage(), btnPause.getScene().getWindow());
         }
     }
 
-    @SuppressWarnings("PMD.UnusedPrivateMethod")
     @FXML
     private void onImportMemoryAllocatorClicked() {
         MemoryManager currentMemory = kernel.getMemory();
@@ -304,15 +303,14 @@ public class MainController implements Initializable {
             PlatformEnvironment.getManager().showInfoAlert("Success", "Allocator Loaded", 
                 "Successfully hot-swapped memory allocator to: " + customAllocator.getClass().getSimpleName(), 
                 btnPause.getScene().getWindow());
-        } catch (Throwable t) {
-            FileLogger.log(FileLogger.LogLevel.ERROR, "Failed to load allocator plugin: " + t.getMessage());
-            FileLogger.log(t);
+        } catch (Exception e) {
+            FileLogger.log(FileLogger.LogLevel.ERROR, "Failed to load allocator plugin: " + e.getMessage());
+            FileLogger.log(e);
             PlatformEnvironment.getManager().showErrorAlert("Import Error", "Failed to load plugin", 
-                t.getMessage(), btnPause.getScene().getWindow());
+                e.getMessage(), btnPause.getScene().getWindow());
         }
     }
 
-    @SuppressWarnings("PMD.UnusedPrivateMethod")
     @FXML
     private void onImportPageReplacementClicked() {
         MemoryManager currentMemory = kernel.getMemory();
@@ -361,11 +359,11 @@ public class MainController implements Initializable {
             PlatformEnvironment.getManager().showInfoAlert("Success", "Policy Loaded", 
                 "Successfully hot-swapped page replacement to: " + customPolicy.getClass().getSimpleName(), 
                 btnPause.getScene().getWindow());
-        } catch (Throwable t) {
-            FileLogger.log(FileLogger.LogLevel.ERROR, "Failed to load page replacement plugin: " + t.getMessage());
-            FileLogger.log(t);
+        } catch (Exception e) {
+            FileLogger.log(FileLogger.LogLevel.ERROR, "Failed to load page replacement plugin: " + e.getMessage());
+            FileLogger.log(e);
             PlatformEnvironment.getManager().showErrorAlert("Import Error", "Failed to load plugin", 
-                t.getMessage(), btnPause.getScene().getWindow());
+                e.getMessage(), btnPause.getScene().getWindow());
         }
     }
 
@@ -539,9 +537,9 @@ public class MainController implements Initializable {
                             }
                         });
                     }
-                } catch (Throwable t) {
+                } catch (Exception e) {
                     PlatformEnvironment.getManager().showErrorAlert(
-                        "Error", "Plugin Inspection Failed", t.getMessage(), btnPause.getScene().getWindow());
+                        "Error", "Plugin Inspection Failed", e.getMessage(), btnPause.getScene().getWindow());
                 }
             });
     }

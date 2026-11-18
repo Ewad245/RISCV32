@@ -18,6 +18,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -45,11 +46,13 @@ class PluginLoaderTest {
         }
 
         PluginLoader.PluginManifest manifest = PluginLoader.inspectJar(pluginJar);
-        assertNotNull(manifest);
-        assertFalse(manifest.isEmpty());
-        assertTrue(manifest.hasScheduler(), "JAR should provide Scheduler");
-        assertTrue(manifest.hasAllocator(), "JAR should provide AllocationStrategy");
-        assertTrue(manifest.hasReplacementPolicy(), "JAR should provide ReplacementPolicy");
+        assertAll("inspectJarManifest",
+            () -> assertNotNull(manifest, "Inspected plugin manifest should not be null"),
+            () -> assertFalse(manifest.isEmpty(), "Manifest should detect at least one SPI service"),
+            () -> assertTrue(manifest.hasScheduler(), "JAR should provide Scheduler"),
+            () -> assertTrue(manifest.hasAllocator(), "JAR should provide AllocationStrategy"),
+            () -> assertTrue(manifest.hasReplacementPolicy(), "JAR should provide ReplacementPolicy")
+        );
     }
 
     @Test
@@ -59,11 +62,13 @@ class PluginLoaderTest {
         }
 
         AllocationStrategy allocator = PluginLoader.loadCustomAllocator(pluginJar);
-        assertNotNull(allocator);
-
         List<MemoryBlock> holes = Collections.singletonList(new MemoryBlock(0x1000, 1024));
         int region = allocator.findRegion(holes, 512);
-        assertEquals(0x1000, region);
+
+        assertAll("customAllocator",
+            () -> assertNotNull(allocator, "Loaded allocator should not be null"),
+            () -> assertEquals(0x1000, region, "Allocator should select matching memory region 0x1000")
+        );
     }
 
     @Test
@@ -73,17 +78,19 @@ class PluginLoaderTest {
         }
 
         Scheduler scheduler = PluginLoader.loadCustomScheduler(pluginJar);
-        assertNotNull(scheduler);
-
         Task t1 = new Task(1, 0, 1024, 0, new ProgramInfo(0, 0, 0, 0, 0, 0));
         t1.setPriority(5);
         t1.setState(TaskState.READY);
 
         scheduler.addTask(t1);
-        assertEquals(1, scheduler.getReadyTaskCount());
-
+        int readyCount = scheduler.getReadyTaskCount();
         Task scheduled = scheduler.schedule();
-        assertEquals(t1, scheduled);
+
+        assertAll("customScheduler",
+            () -> assertNotNull(scheduler, "Loaded scheduler should not be null"),
+            () -> assertEquals(1, readyCount, "Scheduler should contain 1 ready task before scheduling"),
+            () -> assertEquals(t1, scheduled, "Scheduler should return the added ready task")
+        );
     }
 
     @Test
@@ -93,13 +100,14 @@ class PluginLoaderTest {
         }
 
         ReplacementPolicy policy = PluginLoader.loadCustomReplacementPolicy(pluginJar);
-        assertNotNull(policy);
-
         policy.onMap(3);
         policy.onMap(7);
-
         int victim = policy.pickVictim(f -> f == 3);
-        assertEquals(3, victim);
+
+        assertAll("customReplacementPolicy",
+            () -> assertNotNull(policy, "Loaded replacement policy should not be null"),
+            () -> assertEquals(3, victim, "Policy should select candidate frame 3 as victim")
+        );
     }
 
     @Test
@@ -115,11 +123,13 @@ class PluginLoaderTest {
 
         // Load plugin from this file
         AllocationStrategy strategy = PluginLoader.loadCustomAllocator(tempTestJar);
-        assertNotNull(strategy);
 
         // Verify the original temp file is NOT locked on Windows: we should be able to delete or overwrite it immediately
         boolean deleted = tempTestJar.delete();
-        assertTrue(deleted, "The original JAR file must not be locked by PluginLoader!");
+        assertAll("noFileLocking",
+            () -> assertNotNull(strategy, "Loaded allocator should not be null"),
+            () -> assertTrue(deleted, "The original JAR file must not be locked by PluginLoader!")
+        );
     }
 
     @Test

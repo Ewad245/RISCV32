@@ -139,7 +139,9 @@ class PipelineSimulationTest {
             cpu.clockTick();
         }
 
-        assertEquals(0, cpu.getRegisters()[0], "x0 must remain 0 after atomic instruction writing to x0");
-        assertEquals(0, memory.readWord(0x100), "Memory at 0x100 should be 0 after unlock");
+        assertAll("atomicZeroRegister",
+            () -> assertEquals(0, cpu.getRegisters()[0], "x0 must remain 0 after atomic instruction writing to x0"),
+            () -> assertEquals(0, memory.readWord(0x100), "Memory at 0x100 should be 0 after unlock")
+        );
     }
 }
