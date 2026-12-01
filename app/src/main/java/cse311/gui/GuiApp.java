@@ -98,10 +98,12 @@ public class GuiApp extends Application {
                     event.consume();
                 }
             } else if (event.getCode() == KeyCode.F10) {
-                if (currentController != null) {
-                    currentController.handleStepInstruction();
+                if (!isInputConsumer(focusOwner)) {
+                    if (currentController != null) {
+                        currentController.handleStepInstruction();
+                    }
+                    event.consume();
                 }
-                event.consume();
             }
         });
 
@@ -239,7 +241,7 @@ public class GuiApp extends Application {
         super.stop();
     }
 
-    private boolean isInputConsumer(Node node) {
+    static boolean isInputConsumer(Node node) {
         Node current = node;
         while (current != null) {
             if (current instanceof TextInputControl || current instanceof cse311.gui.components.ScreenView

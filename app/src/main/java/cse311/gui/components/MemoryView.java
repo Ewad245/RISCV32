@@ -29,6 +29,9 @@ public class MemoryView extends Pane {
     private final MemoryManager memory;
     private final Canvas canvas;
     private final boolean isContiguous;
+    private long lastStateVersion = Long.MIN_VALUE;
+    private double lastRenderedWidth = -1;
+    private double lastRenderedHeight = -1;
 
     // Color palette for processes
     private static final Color[] PROCESS_COLORS = {
@@ -76,7 +79,33 @@ public class MemoryView extends Pane {
     }
 
     public void update() {
+        double w = getWidth();
+        double h = getHeight();
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+
+        long currentVersion = getCurrentStateVersion();
+        if (currentVersion == lastStateVersion
+                && Double.compare(w, lastRenderedWidth) == 0
+                && Double.compare(h, lastRenderedHeight) == 0) {
+            return;
+        }
+
+        lastStateVersion = currentVersion;
+        lastRenderedWidth = w;
+        lastRenderedHeight = h;
         draw();
+    }
+
+    private long getCurrentStateVersion() {
+        if (isContiguous) {
+            return ((ContiguousMemoryManager) memory).getStateVersion();
+        }
+        if (memory instanceof PagedMemoryManager pmm) {
+            return pmm.getStateVersion();
+        }
+        return lastStateVersion + 1;
     }
 
     private void draw() {
@@ -84,6 +113,10 @@ public class MemoryView extends Pane {
         double h = getHeight();
         if (w == 0 || h == 0)
             return;
+
+        lastRenderedWidth = w;
+        lastRenderedHeight = h;
+        lastStateVersion = getCurrentStateVersion();
 
         canvas.setWidth(w);
         canvas.setHeight(h);
@@ -106,7 +139,7 @@ public class MemoryView extends Pane {
     private void drawContiguous(GraphicsContext gc, double w, double h) {
         ContiguousMemoryManager cmm = (ContiguousMemoryManager) memory;
 
-        int totalMem = 12 * 1024 * 1024; // 12MB
+        int totalMem = Math.max(1, cmm.getTotalMemory());
         double scale = w / totalMem;
         double barHeight = 60;
         double y = 50;
@@ -396,7 +429,7 @@ public class MemoryView extends Pane {
 
         ContiguousMemoryManager cmm = (ContiguousMemoryManager) memory;
         double w = getWidth();
-        int totalMem = 12 * 1024 * 1024; // 12MB
+        int totalMem = Math.max(1, cmm.getTotalMemory());
         double scale = w / totalMem;
 
         double x = e.getX();

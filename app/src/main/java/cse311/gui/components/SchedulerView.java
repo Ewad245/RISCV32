@@ -3,19 +3,17 @@ package cse311.gui.components;
 import cse311.kernel.Kernel;
 import cse311.kernel.process.Task;
 import javafx.application.Platform;
-import javafx.collections.FXCollections;
 import javafx.fxml.FXML;
 import javafx.fxml.FXMLLoader;
 import javafx.scene.control.ListView;
 import javafx.scene.layout.VBox;
 
 import java.io.IOException;
-import java.util.Collection;
-import java.util.stream.Collectors;
-import java.util.List;
 import java.util.ArrayList;
-import java.util.Map;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 @SuppressWarnings("PMD.AvoidLiteralsInIfCondition")
 public class SchedulerView extends VBox {
@@ -30,6 +28,11 @@ public class SchedulerView extends VBox {
     private ListView<String> sleepList;
     @FXML
     private ListView<String> cvWaitList;
+
+    private long lastReadyFingerprint = Long.MIN_VALUE;
+    private long lastIoFingerprint = Long.MIN_VALUE;
+    private long lastSleepFingerprint = Long.MIN_VALUE;
+    private long lastCvFingerprint = Long.MIN_VALUE;
 
     public SchedulerView(Kernel kernel) {
         this.kernel = kernel;
@@ -46,21 +49,73 @@ public class SchedulerView extends VBox {
     }
 
     public void update() {
-        if (kernel == null)
+        if (kernel == null) {
             return;
+        }
 
-        // Ensure UI updates happen on JavaFX thread
-        Platform.runLater(() -> {
-            updateList(readyList, kernel.getReadyQueue());
-            updateList(ioList, kernel.getIoWaitQueue());
-            updateList(sleepList, kernel.getSleepWaitQueue());
-            updateCvWaitList();
-        });
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(this::update);
+            return;
+        }
+
+        Collection<Task> readyTasks = kernel.getReadyQueue();
+        long readyFp = computeQueueFingerprint(readyTasks);
+        if (readyFp != lastReadyFingerprint) {
+            lastReadyFingerprint = readyFp;
+            updateList(readyList, readyTasks);
+        }
+
+        Collection<Task> ioTasks = kernel.getIoWaitQueue();
+        long ioFp = computeQueueFingerprint(ioTasks);
+        if (ioFp != lastIoFingerprint) {
+            lastIoFingerprint = ioFp;
+            updateList(ioList, ioTasks);
+        }
+
+        Collection<Task> sleepTasks = kernel.getSleepWaitQueue();
+        long sleepFp = computeQueueFingerprint(sleepTasks);
+        if (sleepFp != lastSleepFingerprint) {
+            lastSleepFingerprint = sleepFp;
+            updateList(sleepList, sleepTasks);
+        }
+
+        Collection<Task> cvTasks = kernel.getConditionVariableWaitQueue();
+        long cvFp = computeQueueFingerprint(cvTasks);
+        if (cvFp != lastCvFingerprint) {
+            lastCvFingerprint = cvFp;
+            updateCvWaitList(cvTasks);
+        }
+    }
+
+    private static long computeQueueFingerprint(Collection<Task> tasks) {
+        if (tasks == null) {
+            return 0L;
+        }
+        long hash = 1469598103934665603L;
+        int count = 0;
+        for (Task t : tasks) {
+            if (t == null) {
+                continue;
+            }
+            count++;
+            hash ^= t.getId();
+            hash *= 1099511628211L;
+            hash ^= t.getTgid();
+            hash *= 1099511628211L;
+            hash ^= (t.getState() != null ? t.getState().ordinal() : -1);
+            hash *= 1099511628211L;
+        }
+        hash ^= count;
+        return hash;
     }
 
     private void updateList(ListView<String> listView, Collection<Task> tasks) {
-        if (tasks == null)
+        if (tasks == null || tasks.isEmpty()) {
+            if (!listView.getItems().isEmpty()) {
+                listView.getItems().clear();
+            }
             return;
+        }
 
         // Group threads by TGID for better visualization
         Map<Integer, List<Task>> groups = new HashMap<>();
@@ -91,20 +146,26 @@ public class SchedulerView extends VBox {
             }
         }
 
-        listView.setItems(FXCollections.observableArrayList(items));
+        if (!listView.getItems().equals(items)) {
+            listView.getItems().setAll(items);
+        }
     }
 
-    private void updateCvWaitList() {
-        var cvWaitTasks = kernel.getConditionVariableWaitQueue();
+    private void updateCvWaitList(Collection<Task> cvWaitTasks) {
         if (cvWaitTasks == null || cvWaitTasks.isEmpty()) {
-            cvWaitList.setItems(FXCollections.emptyObservableList());
+            if (!cvWaitList.getItems().isEmpty()) {
+                cvWaitList.getItems().clear();
+            }
             return;
         }
 
-        var items = cvWaitTasks.stream()
-                .map(t -> String.format("PID %d [%s] (WAITING on CV)", t.getId(), t.getName()))
-                .collect(Collectors.toList());
+        List<String> items = new ArrayList<>(cvWaitTasks.size());
+        for (Task t : cvWaitTasks) {
+            items.add(String.format("PID %d [%s] (WAITING on CV)", t.getId(), t.getName()));
+        }
 
-        cvWaitList.setItems(FXCollections.observableArrayList(items));
+        if (!cvWaitList.getItems().equals(items)) {
+            cvWaitList.getItems().setAll(items);
+        }
     }
 }

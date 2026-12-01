@@ -6,6 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 import cse311.MemoryManager;
 import cse311.SimpleMemory;
@@ -24,6 +25,7 @@ public class ContiguousMemoryManager extends MemoryManager {
 
     private final int totalMemory;
     private AllocationStrategy allocator;
+    private final AtomicLong stateVersion = new AtomicLong(1);
 
     // Simulates the Hardware Registers (Per-Core)
     private static class CpuContext {
@@ -57,8 +59,17 @@ public class ContiguousMemoryManager extends MemoryManager {
 
     public synchronized void setAllocationStrategy(AllocationStrategy newAllocator) {
         this.allocator = newAllocator;
+        stateVersion.incrementAndGet();
         cse311.Logger.FileLogger.log(cse311.Logger.FileLogger.LogLevel.INFO,
                 "MemoryManager: Hot-swapped to " + newAllocator.getClass().getSimpleName() + ".");
+    }
+
+    public int getTotalMemory() {
+        return totalMemory;
+    }
+
+    public long getStateVersion() {
+        return stateVersion.get();
     }
 
     public synchronized AllocationStrategy getAllocationStrategy() {
@@ -192,6 +203,7 @@ public class ContiguousMemoryManager extends MemoryManager {
         if (startAddr != -1) {
             updateFreeList(startAddr, size);
             allocatedList.add(new ProcessBlock(pid, startAddr, size));
+            stateVersion.incrementAndGet();
             return true;
         }
         return false;
@@ -243,10 +255,11 @@ public class ContiguousMemoryManager extends MemoryManager {
         // Do NOT free the physical memory — the parent still owns it
         if (sharedPids.remove(pid)) {
             allocatedList.removeIf(b -> b.pid == pid);
+            stateVersion.incrementAndGet();
             return;
         }
 
-        allocatedList.removeIf(b -> {
+        boolean removed = allocatedList.removeIf(b -> {
             if (b.pid == pid) {
                 freeList.add(new MemoryBlock(b.start, b.size));
                 return true;
@@ -254,6 +267,9 @@ public class ContiguousMemoryManager extends MemoryManager {
             return false;
         });
         mergeHoles();
+        if (removed) {
+            stateVersion.incrementAndGet();
+        }
     }
 
     /**
@@ -266,6 +282,7 @@ public class ContiguousMemoryManager extends MemoryManager {
                 // Create an alias block pointing to the same physical region
                 allocatedList.add(new ProcessBlock(childPid, pb.start, pb.size));
                 sharedPids.add(childPid);
+                stateVersion.incrementAndGet();
                 return;
             }
         }
@@ -302,6 +319,7 @@ public class ContiguousMemoryManager extends MemoryManager {
         if (currentPos < totalMemory) {
             freeList.add(new MemoryBlock(currentPos, totalMemory - currentPos));
         }
+        stateVersion.incrementAndGet();
     }
 
     private void updateFreeList(int start, int size) {

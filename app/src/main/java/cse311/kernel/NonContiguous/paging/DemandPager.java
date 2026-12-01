@@ -74,7 +74,8 @@ public class DemandPager implements Pager {
                             victimAS.unmapPage(owner.vpn);
                         }
 
-                        // 5. Clear ownership and notify the replacement policy
+                        // 5. Shoot down cross-core TLBs, clear ownership, and notify replacement policy
+                        mm.flushTlb();
                         mm.setFrameOwner(frame, null);
                         repl.onUnmap(frame);
                     }

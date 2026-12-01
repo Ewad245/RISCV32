@@ -918,6 +918,16 @@ wbVal = memWb.memToReg ? memWb.memReadData : memWb.aluResult;
         return x.clone(); // Return a copy to prevent external modification
     }
 
+    /**
+     * Copies all 32 general-purpose registers into the provided destination array
+     * without heap allocation.
+     */
+    public void copyRegisters(int[] dest) {
+        if (dest != null && dest.length >= 32) {
+            System.arraycopy(this.x, 0, dest, 0, 32);
+        }
+    }
+
     public void setRegisters(int[] registers) {
         if (registers.length == 32) {
             System.arraycopy(registers, 0, this.x, 0, 32);

@@ -8,6 +8,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Sv32-like 2-level page table for per-process virtual memory.
@@ -65,8 +66,6 @@ public class PagedMemoryManager extends MemoryManager {
         this.freeFrames.set(0, totalFrames); // all free
         this.frameRefCount = new int[totalFrames];
         this.frameHeat = new int[totalFrames];
-        Arrays.fill(tlbReadVPage, -1);
-        Arrays.fill(tlbWriteVPage, -1);
     }
 
     /**
@@ -74,6 +73,8 @@ public class PagedMemoryManager extends MemoryManager {
      */
     public synchronized void setPager(Pager pager) {
         this.pager = pager;
+        flushTlb();
+        stateVersion.incrementAndGet();
         cse311.Logger.FileLogger.log(cse311.Logger.FileLogger.LogLevel.INFO,
                 "PagedMemoryManager: Hot-swapped to " + pager.getClass().getSimpleName() + ".");
     }
@@ -144,6 +145,8 @@ public class PagedMemoryManager extends MemoryManager {
 
         // 4. Remove the logical structure
         spaces.remove(pid);
+        flushTlb();
+        stateVersion.incrementAndGet();
         cse311.Logger.FileLogger.log(cse311.Logger.FileLogger.LogLevel.DEBUG,
                 "PagedMemoryManager: Fully reclaimed memory for PID " + pid);
     }
@@ -152,21 +155,57 @@ public class PagedMemoryManager extends MemoryManager {
 
     private static final int TLB_SLOTS = 1024;
     private static final int TLB_MASK = TLB_SLOTS - 1;
-    private final int[] tlbReadVPage = new int[TLB_SLOTS];
-    private final int[] tlbReadPhysBase = new int[TLB_SLOTS];
-    private final int[] tlbWriteVPage = new int[TLB_SLOTS];
-    private final int[] tlbWritePhysBase = new int[TLB_SLOTS];
 
+    private static final class TlbCache {
+        final int[] readVPage = new int[TLB_SLOTS];
+        final int[] readPhysBase = new int[TLB_SLOTS];
+        final int[] writeVPage = new int[TLB_SLOTS];
+        final int[] writePhysBase = new int[TLB_SLOTS];
+        long epoch;
+
+        TlbCache(long initialEpoch) {
+            reset(initialEpoch);
+        }
+
+        void reset(long newEpoch) {
+            Arrays.fill(readVPage, -1);
+            Arrays.fill(writeVPage, -1);
+            this.epoch = newEpoch;
+        }
+    }
+
+    private final AtomicLong tlbEpoch = new AtomicLong(0);
+    private final ThreadLocal<TlbCache> localTlb = ThreadLocal.withInitial(() -> new TlbCache(tlbEpoch.get()));
+    private final AtomicLong stateVersion = new AtomicLong(1);
+
+    private TlbCache currentTlb() {
+        TlbCache tlb = localTlb.get();
+        long globalEpoch = tlbEpoch.get();
+        if (tlb.epoch != globalEpoch) {
+            tlb.reset(globalEpoch);
+        }
+        return tlb;
+    }
+
+    public long getStateVersion() {
+        return stateVersion.get();
+    }
+
+    /**
+     * Performs a cross-core TLB shootdown by advancing the global TLB epoch
+     * and immediately resetting the calling thread's local TLB.
+     */
     public void flushTlb() {
-        Arrays.fill(tlbReadVPage, -1);
-        Arrays.fill(tlbWriteVPage, -1);
+        long newEpoch = tlbEpoch.incrementAndGet();
+        localTlb.get().reset(newEpoch);
     }
 
     public void switchTo(AddressSpace as) {
         // Update the active address space for THIS thread (CPU)
         activeContexts.put(Thread.currentThread().getId(), as);
         fastContext.set(as);
-        flushTlb();
+        // Only invalidate this core's local TLB so other cores are not thrashed
+        localTlb.get().reset(tlbEpoch.get());
     }
 
 
@@ -189,10 +228,11 @@ public class PagedMemoryManager extends MemoryManager {
             super.writeByte(va, val);
             return;
         }
+        TlbCache tlb = currentTlb();
         int page = va >>> 12;
         int slot = page & TLB_MASK;
-        if (page == tlbWriteVPage[slot]) {
-            super.writeByte(tlbWritePhysBase[slot] | (va & 0xFFF), val);
+        if (page == tlb.writeVPage[slot]) {
+            super.writeByte(tlb.writePhysBase[slot] | (va & 0xFFF), val);
             return;
         }
 
@@ -201,8 +241,9 @@ public class PagedMemoryManager extends MemoryManager {
         int frame = pager.ensureResident(current, va, VmAccess.WRITE);
 
         int physBase = frame << 12;
-        tlbWriteVPage[slot] = page;
-        tlbWritePhysBase[slot] = physBase;
+        tlb = currentTlb();
+        tlb.writeVPage[slot] = page;
+        tlb.writePhysBase[slot] = physBase;
 
         int pa = physBase | (va & 0xFFF);
         bumpHeat(pa);
@@ -214,10 +255,11 @@ public class PagedMemoryManager extends MemoryManager {
         if (isUart(va)) {
             return super.readByte(va);
         }
+        TlbCache tlb = currentTlb();
         int page = va >>> 12;
         int slot = page & TLB_MASK;
-        if (page == tlbReadVPage[slot]) {
-            return super.readByte(tlbReadPhysBase[slot] | (va & 0xFFF));
+        if (page == tlb.readVPage[slot]) {
+            return super.readByte(tlb.readPhysBase[slot] | (va & 0xFFF));
         }
 
         AddressSpace current = ensureCurrent();
@@ -225,8 +267,9 @@ public class PagedMemoryManager extends MemoryManager {
         int frame = pager.ensureResident(current, va, VmAccess.READ);
 
         int physBase = frame << 12;
-        tlbReadVPage[slot] = page;
-        tlbReadPhysBase[slot] = physBase;
+        tlb = currentTlb();
+        tlb.readVPage[slot] = page;
+        tlb.readPhysBase[slot] = physBase;
 
         int pa = physBase | (va & 0xFFF);
         bumpHeat(pa);
@@ -238,10 +281,11 @@ public class PagedMemoryManager extends MemoryManager {
         if (isUart(va)) {
             return super.readHalfWord(va);
         }
+        TlbCache tlb = currentTlb();
         int page = va >>> 12;
         int slot = page & TLB_MASK;
-        if (page == tlbReadVPage[slot]) {
-            return super.readHalfWord(tlbReadPhysBase[slot] | (va & 0xFFF));
+        if (page == tlb.readVPage[slot]) {
+            return super.readHalfWord(tlb.readPhysBase[slot] | (va & 0xFFF));
         }
 
         AddressSpace current = ensureCurrent();
@@ -249,8 +293,9 @@ public class PagedMemoryManager extends MemoryManager {
         int frame = pager.ensureResident(current, va, VmAccess.READ);
 
         int physBase = frame << 12;
-        tlbReadVPage[slot] = page;
-        tlbReadPhysBase[slot] = physBase;
+        tlb = currentTlb();
+        tlb.readVPage[slot] = page;
+        tlb.readPhysBase[slot] = physBase;
 
         int pa = physBase | (va & 0xFFF);
         bumpHeat(pa);
@@ -262,10 +307,11 @@ public class PagedMemoryManager extends MemoryManager {
         if (isUart(va)) {
             return super.readWord(va);
         }
+        TlbCache tlb = currentTlb();
         int page = va >>> 12;
         int slot = page & TLB_MASK;
-        if (page == tlbReadVPage[slot]) {
-            return super.readWord(tlbReadPhysBase[slot] | (va & 0xFFF));
+        if (page == tlb.readVPage[slot]) {
+            return super.readWord(tlb.readPhysBase[slot] | (va & 0xFFF));
         }
 
         AddressSpace current = ensureCurrent();
@@ -273,8 +319,9 @@ public class PagedMemoryManager extends MemoryManager {
         int frame = pager.ensureResident(current, va, VmAccess.READ);
 
         int physBase = frame << 12;
-        tlbReadVPage[slot] = page;
-        tlbReadPhysBase[slot] = physBase;
+        tlb = currentTlb();
+        tlb.readVPage[slot] = page;
+        tlb.readPhysBase[slot] = physBase;
 
         int pa = physBase | (va & 0xFFF);
         bumpHeat(pa);
@@ -292,10 +339,11 @@ public class PagedMemoryManager extends MemoryManager {
             super.writeHalfWord(va, v);
             return;
         }
+        TlbCache tlb = currentTlb();
         int page = va >>> 12;
         int slot = page & TLB_MASK;
-        if (page == tlbWriteVPage[slot]) {
-            super.writeHalfWord(tlbWritePhysBase[slot] | (va & 0xFFF), v);
+        if (page == tlb.writeVPage[slot]) {
+            super.writeHalfWord(tlb.writePhysBase[slot] | (va & 0xFFF), v);
             return;
         }
 
@@ -304,8 +352,9 @@ public class PagedMemoryManager extends MemoryManager {
         int frame = pager.ensureResident(current, va, VmAccess.WRITE);
 
         int physBase = frame << 12;
-        tlbWriteVPage[slot] = page;
-        tlbWritePhysBase[slot] = physBase;
+        tlb = currentTlb();
+        tlb.writeVPage[slot] = page;
+        tlb.writePhysBase[slot] = physBase;
 
         int pa = physBase | (va & 0xFFF);
         bumpHeat(pa);
@@ -318,10 +367,11 @@ public class PagedMemoryManager extends MemoryManager {
             super.writeWord(va, v);
             return;
         }
+        TlbCache tlb = currentTlb();
         int page = va >>> 12;
         int slot = page & TLB_MASK;
-        if (page == tlbWriteVPage[slot]) {
-            super.writeWord(tlbWritePhysBase[slot] | (va & 0xFFF), v);
+        if (page == tlb.writeVPage[slot]) {
+            super.writeWord(tlb.writePhysBase[slot] | (va & 0xFFF), v);
             return;
         }
 
@@ -330,8 +380,9 @@ public class PagedMemoryManager extends MemoryManager {
         int frame = pager.ensureResident(current, va, VmAccess.WRITE);
 
         int physBase = frame << 12;
-        tlbWriteVPage[slot] = page;
-        tlbWritePhysBase[slot] = physBase;
+        tlb = currentTlb();
+        tlb.writeVPage[slot] = page;
+        tlb.writePhysBase[slot] = physBase;
 
         int pa = physBase | (va & 0xFFF);
         bumpHeat(pa);
@@ -416,6 +467,7 @@ public class PagedMemoryManager extends MemoryManager {
         if (frame != -1) {
             freeFrames.clear(frame);
             frameRefCount[frame] = 1; // Default to 1 owner
+            stateVersion.incrementAndGet();
             return frame;
         }
         return -1; // out of memory
@@ -444,6 +496,8 @@ public class PagedMemoryManager extends MemoryManager {
 
                 // If frame is in shared map, remove it
                 sharedKeyMap.values().removeIf(val -> val == frame);
+                flushTlb();
+                stateVersion.incrementAndGet();
             }
         }
     }
@@ -495,6 +549,7 @@ public class PagedMemoryManager extends MemoryManager {
 
     public void setFrameOwner(int frame, FrameOwner owner) {
         reverseMap[frame] = owner;
+        stateVersion.incrementAndGet();
     }
 
     /**
@@ -517,7 +572,12 @@ public class PagedMemoryManager extends MemoryManager {
     private void bumpHeat(int pa) {
         int frame = pa >>> 12; // pa / PAGE_SIZE
         if (frame >= 0 && frame < totalFrames) {
-            frameHeat[frame] = Math.min(HEAT_MAX, frameHeat[frame] + HEAT_INC);
+            int prev = frameHeat[frame];
+            int next = Math.min(HEAT_MAX, prev + HEAT_INC);
+            if (next != prev) {
+                frameHeat[frame] = next;
+                stateVersion.incrementAndGet();
+            }
         }
     }
 
@@ -534,10 +594,15 @@ public class PagedMemoryManager extends MemoryManager {
      * Prevents frames from staying permanently hot after a process exits.
      */
     public void decayHeat() {
+        boolean changed = false;
         for (int i = 0; i < frameHeat.length; i++) {
             if (frameHeat[i] > 0) {
                 frameHeat[i] = Math.max(0, frameHeat[i] - HEAT_DECAY);
+                changed = true;
             }
+        }
+        if (changed) {
+            stateVersion.incrementAndGet();
         }
     }
 

@@ -13,6 +13,8 @@ import java.io.IOException;
 
 public class CpuView extends VBox {
 
+    private static final int STACK_POINTER_REG = 2;
+
     private final RV32Cpu cpu;
 
     @FXML
@@ -22,6 +24,10 @@ public class CpuView extends VBox {
 
     private final Label[] nameLabels = new Label[32];
     private final Label[] valLabels = new Label[32];
+    private final int[] lastRegs = new int[32];
+    private final int[] scratchRegs = new int[32];
+    private int lastPc = Integer.MIN_VALUE;
+    private boolean initialized;
 
     // Width of one name+value pair (Name: 40px, Gap: 5px, Value: 80px, Gap: 15px)
     // Approximate, or we can use constraints.
@@ -69,6 +75,9 @@ public class CpuView extends VBox {
 
             Label valLbl = new Label("0x00000000");
             valLbl.getStyleClass().add("reg-value");
+            if (i == STACK_POINTER_REG) { // Stack Pointer (x2)
+                valLbl.getStyleClass().add("stack-pointer");
+            }
             valLabels[i] = valLbl;
         }
     }
@@ -124,23 +133,26 @@ public class CpuView extends VBox {
         }
     }
 
-    @SuppressWarnings("PMD.AvoidLiteralsInIfCondition")
     private void updateView() {
-        if (cpu == null)
+        if (cpu == null) {
             return;
+        }
 
-        lblPc.setText(String.format("PC: 0x%08X", cpu.getProgramCounter()));
+        int pc = cpu.getProgramCounter();
+        if (!initialized || pc != lastPc) {
+            lastPc = pc;
+            lblPc.setText(String.format("PC: 0x%08X", pc));
+        }
 
-        int[] regs = cpu.getRegisters();
+        cpu.copyRegisters(scratchRegs);
         for (int i = 0; i < 32; i++) {
-            valLabels[i].setText(String.format("0x%08X", regs[i]));
-
-            if (i == 2) { // Stack Pointer (x2)
-                if (!valLabels[i].getStyleClass().contains("stack-pointer")) {
-                    valLabels[i].getStyleClass().add("stack-pointer");
-                }
+            int val = scratchRegs[i];
+            if (!initialized || val != lastRegs[i]) {
+                lastRegs[i] = val;
+                valLabels[i].setText(String.format("0x%08X", val));
             }
         }
+        initialized = true;
     }
 
     public void update() {

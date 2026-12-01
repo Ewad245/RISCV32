@@ -128,6 +128,11 @@ public class MainController implements Initializable {
     private VBox[] dashboardAssemblyContainers;
     private VBox[] datapathAssemblyContainers;
 
+    // Dirty-tracking state to avoid redundant JavaFX layout/text updates
+    private Boolean lastPausedState;
+    private int[] lastTabPids;
+    private boolean[] lastTracingEnabled;
+
     public MainController(Kernel kernel, RV32Computer computer, GuiApp guiApp) {
         this.kernel = kernel;
         this.computer = computer;
@@ -573,6 +578,9 @@ public class MainController implements Initializable {
         cpuViews = new CpuView[coreCount];
         assemblyViews = new AssemblyView[coreCount];
         dashboardAssemblyContainers = new VBox[coreCount];
+        lastTabPids = new int[coreCount];
+        java.util.Arrays.fill(lastTabPids, Integer.MIN_VALUE);
+        lastTracingEnabled = new boolean[coreCount];
 
         for (int i = 0; i < coreCount; i++) {
             var cpu = kernel.getCpu(i);
@@ -640,6 +648,9 @@ public class MainController implements Initializable {
         memoryTabContainer.getChildren().add(hexMemoryView);
         VBox.setVgrow(hexMemoryView, Priority.ALWAYS);
 
+        // Refresh immediately when switching Hart / Unified Trace tabs
+        cpuTabs.getSelectionModel().selectedIndexProperty().addListener((obs, oldVal, newVal) -> updateUI());
+
         updateAlgorithmLabels();
     }
 
@@ -705,6 +716,9 @@ public class MainController implements Initializable {
 
             datapathTabs.getTabs().add(tab);
         }
+
+        // Refresh immediately when switching Datapath/Pipeline tabs
+        datapathTabs.getSelectionModel().selectedIndexProperty().addListener((obs, oldVal, newVal) -> updateUI());
     }
 
 
@@ -859,6 +873,9 @@ public class MainController implements Initializable {
                     }
                 }
             }
+
+            // Refresh newly visible view and update scoped CPU tracing immediately
+            updateUI();
         });
         sidebarContainer.getChildren().add(sidebarView);
     }
@@ -893,64 +910,106 @@ public class MainController implements Initializable {
     }
 
     private void updateUI() {
-        // Update Status Label
-        if (kernel.isPaused()) {
-            lblStatus.setText("Status: PAUSED");
-            lblStatus.setStyle("-fx-text-fill: red; -fx-font-weight: bold;");
-        } else {
-            lblStatus.setText("Status: RUNNING");
-            lblStatus.setStyle("-fx-text-fill: green;");
+        // 1. Update Status Label only on state transition
+        boolean isPaused = kernel.isPaused();
+        if (lastPausedState == null || lastPausedState != isPaused) {
+            lastPausedState = isPaused;
+            if (isPaused) {
+                lblStatus.setText("Status: PAUSED");
+                lblStatus.setStyle("-fx-text-fill: red; -fx-font-weight: bold;");
+            } else {
+                lblStatus.setText("Status: RUNNING");
+                lblStatus.setStyle("-fx-text-fill: green;");
+            }
         }
 
-        // Update components based on visibility to save resources
-        if (dashboardPane.isVisible()) {
-            // Refresh Dashboard sub-views
-            for (int i = 0; i < cpuViews.length; i++) {
-                cpuViews[i].update();
-                // AssemblyView is updated via the container it's in
-                if (dashboardAssemblyContainers[i] != null &&
-                        !dashboardAssemblyContainers[i].getChildren().isEmpty()) {
-                    assemblyViews[i].update();
-                }
+        int coreCount = kernel.getConfig().getCoreCount();
+        boolean dashboardVisible = dashboardPane != null && dashboardPane.isVisible();
+        boolean datapathVisible = datapathTabs != null && datapathTabs.isVisible();
+        int selectedCpuTab = (cpuTabs != null) ? cpuTabs.getSelectionModel().getSelectedIndex() : -1;
+        int selectedDatapathTab = (datapathTabs != null) ? datapathTabs.getSelectionModel().getSelectedIndex() : -1;
 
-                // Update Tab Title with PID
+        // 2. Scope CPU tracing to cores that actually need trace recording
+        updateTracingState(coreCount, isPaused, dashboardVisible, datapathVisible, selectedCpuTab, selectedDatapathTab);
+
+        // 3. Update only visible views and the currently selected Hart tab
+        if (dashboardVisible) {
+            // Update tab titles only when a core's running PID changes
+            for (int i = 0; i < cpuViews.length; i++) {
                 Task task = kernel.getCpu(i).getCurrentTask();
                 int pid = (task != null) ? task.getId() : 0;
-                cpuTabs.getTabs().get(i).setText("Hart " + i + " [PID: " + pid + "]");
+                if (lastTabPids[i] != pid) {
+                    lastTabPids[i] = pid;
+                    cpuTabs.getTabs().get(i).setText("Hart " + i + " [PID: " + pid + "]");
+                }
             }
-            if (unifiedAssemblyView != null) {
+
+            if (selectedCpuTab >= 0 && selectedCpuTab < cpuViews.length) {
+                cpuViews[selectedCpuTab].update();
+                if (dashboardAssemblyContainers[selectedCpuTab] != null
+                        && !dashboardAssemblyContainers[selectedCpuTab].getChildren().isEmpty()) {
+                    assemblyViews[selectedCpuTab].update();
+                }
+            } else if (selectedCpuTab == cpuViews.length && unifiedAssemblyView != null) {
                 unifiedAssemblyView.update();
             }
+
             schedulerView.update();
             memoryView.update();
         }
 
-        // Enable CPU tracing when Pipeline View or Dashboard is visible, paused, or running in slow-motion
-        boolean shouldTrace = datapathTabs.isVisible() || dashboardPane.isVisible() || kernel.isPaused() || (speedSlider != null && speedSlider.getValue() > 0);
-        for (int i = 0; i < kernel.getConfig().getCoreCount(); i++) {
-            kernel.getCpu(i).setTracingEnabled(shouldTrace);
-        }
-
-        if (datapathTabs.isVisible()) {
-            for (int i = 0; i < pipelineViews.length; i++) {
-                pipelineViews[i].update();
-                // Update AssemblyView if it's in the datapath container
-                if (datapathAssemblyContainers[i] != null &&
-                        !datapathAssemblyContainers[i].getChildren().isEmpty()) {
-                    assemblyViews[i].update();
-                }
+        if (datapathVisible && selectedDatapathTab >= 0 && selectedDatapathTab < pipelineViews.length) {
+            pipelineViews[selectedDatapathTab].update();
+            if (datapathAssemblyContainers[selectedDatapathTab] != null
+                    && !datapathAssemblyContainers[selectedDatapathTab].getChildren().isEmpty()) {
+                assemblyViews[selectedDatapathTab].update();
             }
         }
 
-
-        if (memoryTabContainer.isVisible()) {
+        if (memoryTabContainer != null && memoryTabContainer.isVisible() && hexMemoryView != null) {
             hexMemoryView.update();
+        }
+    }
+
+    private void updateTracingState(int coreCount, boolean isPaused, boolean dashboardVisible,
+            boolean datapathVisible, int selectedCpuTab, int selectedDatapathTab) {
+        boolean slowOrPaused = isPaused || (speedSlider != null && speedSlider.getValue() > 0);
+        boolean unifiedTraceSelected = dashboardVisible && selectedCpuTab == coreCount && unifiedAssemblyView != null;
+
+        boolean activeAsmTraceAll = false;
+        int activeAsmTraceHart = -1;
+        if (dashboardVisible && selectedCpuTab >= 0 && selectedCpuTab < assemblyViews.length
+                && assemblyViews[selectedCpuTab] != null && assemblyViews[selectedCpuTab].isTraceModeActive()) {
+            AssemblyView.TargetScope scope = assemblyViews[selectedCpuTab].getActiveScope();
+            if (scope == null || scope.type == AssemblyView.ScopeType.ALL_HARTS
+                    || scope.type == AssemblyView.ScopeType.TASK) {
+                activeAsmTraceAll = true;
+            } else {
+                activeAsmTraceHart = scope.id;
+            }
+        }
+
+        for (int i = 0; i < coreCount; i++) {
+            boolean desired = slowOrPaused
+                    || unifiedTraceSelected
+                    || activeAsmTraceAll
+                    || (i == activeAsmTraceHart)
+                    || (datapathVisible && i == selectedDatapathTab);
+            if (lastTracingEnabled == null || lastTracingEnabled[i] != desired) {
+                kernel.getCpu(i).setTracingEnabled(desired);
+                if (lastTracingEnabled != null) {
+                    lastTracingEnabled[i] = desired;
+                }
+            }
         }
     }
 
     public void shutdown() {
         if (uiUpdateTimer != null) {
             uiUpdateTimer.stop();
+        }
+        if (hexMemoryView != null) {
+            hexMemoryView.shutdown();
         }
         if (screenView != null) {
             screenView.stop();

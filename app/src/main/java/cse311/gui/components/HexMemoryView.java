@@ -22,18 +22,36 @@ import javafx.scene.text.Font;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-@SuppressWarnings("PMD.LooseCoupling")
 public class HexMemoryView extends VBox {
+
+    private static final int ROW_SIZE = 16;
+    private static final int CODE_REGION_ADDR = 0x10000;
+    private static final int HEAP_REGION_ADDR = 0x100000;
+    private static final long FIRST_NON_ZERO_SENTINEL = -1L;
+    private static final String PRESET_PLACEHOLDER = "Presets...";
+    private static final String PRESET_FIRST_NON_ZERO = "First Non-Zero Row";
 
     private final MemoryManager memory;
     private final ListView<Integer> listView;
-    private volatile byte[] memorySnapshot;
     private final List<Integer> allAddresses;
-    private volatile List<Integer> nonZeroAddresses;
     private final ObservableList<Integer> displayedItems;
-    private boolean hideZeroRows = false;
+    private final ExecutorService snapshotExecutor;
+    private final AtomicBoolean updateInProgress = new AtomicBoolean(false);
+    private final AtomicBoolean isShutdown = new AtomicBoolean(false);
+
+    // Double-buffered snapshots: FX thread reads frontSnapshot, worker fills backSnapshot.
+    // Swapped strictly on the FX thread while updateInProgress == true.
+    private byte[] frontSnapshot;
+    private byte[] backSnapshot;
+    private List<Integer> nonZeroAddresses;
+    private volatile boolean hideZeroRows;
 
     // Pre-computed hex lookup table for performance
     private static final String[] HEX_LOOKUP = new String[256];
@@ -48,18 +66,28 @@ public class HexMemoryView extends VBox {
         this.setPadding(new Insets(10));
         this.setSpacing(10);
 
+        this.snapshotExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "HexMemoryView-Snapshot");
+            t.setDaemon(true);
+            return t;
+        });
+
+        // Pre-allocate reusable double buffers for zero-allocation refreshes
+        byte[] memData = memory.getByteMemory();
+        int memSize = memData.length;
+        this.frontSnapshot = memData.clone();
+        this.backSnapshot = new byte[memSize];
+
         // Toolbar with filter option
         CheckBox hideZeroCheckBox = new CheckBox("Hide Zero Rows");
         hideZeroCheckBox.setSelected(false);
         hideZeroCheckBox.setOnAction(e -> {
             hideZeroRows = hideZeroCheckBox.isSelected();
+            if (hideZeroRows) {
+                nonZeroAddresses = computeNonZeroAddresses(frontSnapshot);
+            }
             applyFilter();
         });
-
-        // Pre-calculate all row start addresses
-        byte[] memData = memory.getByteMemory();
-        memorySnapshot = memData.clone();
-        int memSize = memData.length;
 
         // Jump to address controls
         Label lblJump = new Label("Jump:");
@@ -71,34 +99,36 @@ public class HexMemoryView extends VBox {
         Label lblJumpStatus = new Label();
         lblJumpStatus.setStyle("-fx-text-fill: #e74c3c; -fx-font-size: 11px;");
 
+        Map<String, Long> presetAddresses = buildDynamicPresets(memSize);
         ComboBox<String> presetCombo = new ComboBox<>();
-        presetCombo.getItems().addAll(
-                "Presets...",
-                "Code Base (0x00010000)",
-                "Heap Start (0x00100000)",
-                "Top of RAM (0x07FFF000)",
-                "UART MMIO (0x10000000)",
-                "Framebuffer (0x11000000)",
-                "Stack (0x7FFFFFF0)"
-        );
-        presetCombo.setValue("Presets...");
+        presetCombo.getItems().add(PRESET_PLACEHOLDER);
+        presetCombo.getItems().addAll(presetAddresses.keySet());
+        presetCombo.setValue(PRESET_PLACEHOLDER);
         presetCombo.setOnAction(e -> {
             String val = presetCombo.getValue();
-            if (val == null || "Presets...".equals(val)) return;
-            long addr = 0;
-            if (val.contains("0x00010000")) addr = 0x10000L;
-            else if (val.contains("0x00100000")) addr = 0x100000L;
-            else if (val.contains("0x07FFF000")) addr = 0x7FFF000L;
-            else if (val.contains("0x10000000")) addr = 0x10000000L;
-            else if (val.contains("0x11000000")) addr = 0x11000000L;
-            else if (val.contains("0x7FFFFFF0")) addr = 0x7FFFFFF0L;
+            if (val == null || PRESET_PLACEHOLDER.equals(val)) {
+                return;
+            }
+            Long presetAddr = presetAddresses.get(val);
+            if (presetAddr == null) {
+                return;
+            }
+            long addr = (presetAddr == FIRST_NON_ZERO_SENTINEL)
+                    ? findFirstNonZeroRow(frontSnapshot)
+                    : presetAddr;
+            if (addr < 0) {
+                lblJumpStatus.setText("All RAM rows are currently zero");
+                return;
+            }
             txtJump.setText(String.format("0x%08X", addr));
             jumpToAddress(addr, lblJumpStatus, memSize);
         });
 
         Runnable doJump = () -> {
             String text = txtJump.getText();
-            if (text == null || text.trim().isEmpty()) return;
+            if (text == null || text.trim().isEmpty()) {
+                return;
+            }
             try {
                 long addr = Long.parseUnsignedLong(text.trim().replaceAll("(?i)^0x", ""), 16);
                 jumpToAddress(addr, lblJumpStatus, memSize);
@@ -122,16 +152,13 @@ public class HexMemoryView extends VBox {
         listView.setStyle("-fx-font-family: 'Monospaced'; -fx-font-size: 14;");
         VBox.setVgrow(listView, Priority.ALWAYS);
 
-        int numRows = (memSize + 15) / 16;
-
+        int numRows = (memSize + ROW_SIZE - 1) / ROW_SIZE;
         allAddresses = new ArrayList<>(numRows);
-        for (int i = 0; i < memSize; i += 16) {
+        for (int i = 0; i < memSize; i += ROW_SIZE) {
             allAddresses.add(i);
         }
 
-        // Compute non-zero addresses initially
-        nonZeroAddresses = computeNonZeroAddresses(memorySnapshot);
-
+        nonZeroAddresses = Collections.emptyList();
         displayedItems = FXCollections.observableArrayList(allAddresses);
         listView.setItems(displayedItems);
 
@@ -141,28 +168,99 @@ public class HexMemoryView extends VBox {
         this.getChildren().addAll(toolbar, header, listView);
     }
 
-    public void update() {
-        // Take snapshot and compute non-zero addresses in background
-        Thread computeThread = new Thread(() -> {
-            byte[] snapshot = memory.getByteMemory().clone();
-            ArrayList<Integer> nonZero = (ArrayList<Integer>) computeNonZeroAddresses(snapshot);
+    static Map<String, Long> buildDynamicPresets(int memSize) {
+        Map<String, Long> presets = new LinkedHashMap<>();
+        presets.put("RAM Base (0x00000000)", 0x0L);
+        if (memSize > CODE_REGION_ADDR) {
+            presets.put("Low RAM / Code (0x00010000)", (long) CODE_REGION_ADDR);
+        }
+        if (memSize > HEAP_REGION_ADDR) {
+            presets.put("Heap Region (0x00100000)", (long) HEAP_REGION_ADDR);
+        }
+        if (memSize > ROW_SIZE) {
+            long midRam = (memSize / 2L) & ~0xFL;
+            presets.put(String.format("Mid RAM (0x%08X)", midRam), midRam);
+            long topRam = Math.max(0L, (memSize - 0x1000L) & ~0xFL);
+            if (topRam != midRam && topRam > 0L) {
+                presets.put(String.format("Top of RAM (0x%08X)", topRam), topRam);
+            }
+        }
+        presets.put(PRESET_FIRST_NON_ZERO, FIRST_NON_ZERO_SENTINEL);
+        return presets;
+    }
 
-            // Update on FX thread
-            Platform.runLater(() -> {
-                memorySnapshot = snapshot;
-                nonZeroAddresses = nonZero;
-                applyFilter();
-            });
+    private static long findFirstNonZeroRow(byte[] mem) {
+        for (int addr = 0; addr < mem.length; addr += ROW_SIZE) {
+            if (!isRowAllZeros(addr, mem)) {
+                return addr;
+            }
+        }
+        return -1L;
+    }
+
+    public void update() {
+        if (isShutdown.get() || !updateInProgress.compareAndSet(false, true)) {
+            return;
+        }
+
+        final boolean computeNonZero = hideZeroRows;
+        final byte[] targetBackBuffer = backSnapshot;
+
+        snapshotExecutor.execute(() -> {
+            try {
+                byte[] src = memory.getByteMemory();
+                int copyLen = Math.min(src.length, targetBackBuffer.length);
+                System.arraycopy(src, 0, targetBackBuffer, 0, copyLen);
+
+                List<Integer> computedNonZero = computeNonZero
+                        ? computeNonZeroAddresses(targetBackBuffer)
+                        : null;
+
+                Platform.runLater(() -> {
+                    try {
+                        if (isShutdown.get()) {
+                            return;
+                        }
+                        // Swap front and back buffers cleanly on FX thread
+                        byte[] previousFront = frontSnapshot;
+                        frontSnapshot = targetBackBuffer;
+                        backSnapshot = previousFront;
+
+                        if (hideZeroRows) {
+                            nonZeroAddresses = (computedNonZero != null)
+                                    ? computedNonZero
+                                    : computeNonZeroAddresses(frontSnapshot);
+                            if (!displayedItems.equals(nonZeroAddresses)) {
+                                displayedItems.setAll(nonZeroAddresses);
+                            } else {
+                                listView.refresh();
+                            }
+                        } else {
+                            // Only re-render visible cells instead of replacing 524k items
+                            listView.refresh();
+                        }
+                    } finally {
+                        updateInProgress.set(false);
+                    }
+                });
+            } catch (IllegalStateException e) {
+                // FX toolkit shutting down
+                updateInProgress.set(false);
+            }
         });
-        computeThread.setDaemon(true);
-        computeThread.start();
+    }
+
+    public void shutdown() {
+        if (isShutdown.compareAndSet(false, true)) {
+            snapshotExecutor.shutdownNow();
+        }
     }
 
     private List<Integer> computeNonZeroAddresses(byte[] mem) {
         List<Integer> nonZero = new ArrayList<>();
         int memSize = mem.length;
 
-        for (int addr = 0; addr < memSize; addr += 16) {
+        for (int addr = 0; addr < memSize; addr += ROW_SIZE) {
             if (!isRowAllZeros(addr, mem)) {
                 nonZero.add(addr);
             }
@@ -172,12 +270,11 @@ public class HexMemoryView extends VBox {
 
     private void applyFilter() {
         List<Integer> newItems = hideZeroRows ? nonZeroAddresses : allAddresses;
-        // Batch update: setAll is much faster than clear + addAll individually
         displayedItems.setAll(newItems);
     }
 
-    private boolean isRowAllZeros(int address, byte[] mem) {
-        int end = Math.min(address + 16, mem.length);
+    private static boolean isRowAllZeros(int address, byte[] mem) {
+        int end = Math.min(address + ROW_SIZE, mem.length);
         for (int i = address; i < end; i++) {
             if (mem[i] != 0) {
                 return false;
@@ -203,10 +300,10 @@ public class HexMemoryView extends VBox {
         // Address: 8 chars hex
         sb.append(String.format("%08X:    ", address));
 
-        byte[] mem = memorySnapshot;
-        StringBuilder ascii = new StringBuilder(16);
+        byte[] mem = frontSnapshot;
+        StringBuilder ascii = new StringBuilder(ROW_SIZE);
 
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < ROW_SIZE; i++) {
             int currentAddr = address + i;
             if (currentAddr < mem.length) {
                 int b = mem[currentAddr] & 0xFF; // Unsigned byte
@@ -217,7 +314,7 @@ public class HexMemoryView extends VBox {
                 ascii.append(c);
             } else {
                 sb.append("   ");
-                ascii.append(" ");
+                ascii.append(' ');
             }
         }
 
@@ -233,11 +330,11 @@ public class HexMemoryView extends VBox {
             return;
         }
         if (address >= memSize) {
-            statusLabel.setText(String.format("0x%08X is MMIO/Virtual (RAM: 0x0-0x%08X)", address, memSize));
+            statusLabel.setText(String.format("0x%08X is MMIO/Virtual (Physical RAM: 0x0-0x%08X)", address, memSize));
             return;
         }
         statusLabel.setText("");
-        int targetRow = (int) (address & ~0xF);
+        int targetRow = (int) (address & ~0xFL);
         int index;
         if (hideZeroRows) {
             index = Collections.binarySearch(displayedItems, targetRow);
@@ -245,7 +342,7 @@ public class HexMemoryView extends VBox {
                 index = Math.max(0, -(index + 1) - 1);
             }
         } else {
-            index = targetRow / 16;
+            index = targetRow / ROW_SIZE;
         }
         if (index >= 0 && index < displayedItems.size()) {
             listView.scrollTo(index);

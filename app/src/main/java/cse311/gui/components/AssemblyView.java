@@ -91,7 +91,13 @@ public class AssemblyView extends VBox {
     private int animationPreviousPc = -1;
     private int cachedInstructionsPid = -1;
     private TargetScope activeScope;
-    private int lastKnownTaskCount = -1;
+    private long lastTaskListFingerprint = Long.MIN_VALUE;
+    private String lastStatusText;
+    private String lastStatusStyle;
+    private int lastRenderedPc = Integer.MIN_VALUE;
+    private long lastRenderedCycleCount = -1L;
+    private long lastTraceFingerprint = Long.MIN_VALUE;
+    private boolean forceFollowScroll;
 
     public AssemblyView(RV32Cpu cpu, MemoryManager memory) {
         this(null, cpu, memory);
@@ -135,10 +141,23 @@ public class AssemblyView extends VBox {
         this.cpu = cpu;
         this.cachedInstructionsPid = -1;
         this.currentPc = -1;
+        this.lastRenderedPc = Integer.MIN_VALUE;
+        this.lastRenderedCycleCount = -1L;
+        this.lastTraceFingerprint = Long.MIN_VALUE;
+        this.forceFollowScroll = true;
         this.instructions.clear();
         this.addressToIndexMap.clear();
         refreshScopeItems();
         update();
+    }
+
+    public boolean isTraceModeActive() {
+        return (btnModeTrace != null && btnModeTrace.isSelected())
+                || (btnModeSplit != null && btnModeSplit.isSelected());
+    }
+
+    public TargetScope getActiveScope() {
+        return activeScope;
     }
 
     private void setupTraceView() {
@@ -195,6 +214,9 @@ public class AssemblyView extends VBox {
                 activeScope = sel;
                 cachedInstructionsPid = -1; // Force disassembly refresh
                 currentPc = -1;
+                lastRenderedPc = Integer.MIN_VALUE;
+                lastTraceFingerprint = Long.MIN_VALUE;
+                forceFollowScroll = true;
                 update();
             }
         });
@@ -204,8 +226,26 @@ public class AssemblyView extends VBox {
                 oldVal.setSelected(true);
                 return;
             }
+            lastTraceFingerprint = Long.MIN_VALUE;
             updateViewMode();
+            update();
         });
+
+        if (chkFollowPc != null) {
+            chkFollowPc.selectedProperty().addListener((obs, oldVal, newVal) -> {
+                if (Boolean.TRUE.equals(newVal)) {
+                    forceFollowScroll = true;
+                    update();
+                }
+            });
+        }
+
+        if (chkUserOnly != null) {
+            chkUserOnly.selectedProperty().addListener((obs, oldVal, newVal) -> {
+                lastTraceFingerprint = Long.MIN_VALUE;
+                update();
+            });
+        }
     }
 
     private void updateViewMode() {
@@ -256,6 +296,7 @@ public class AssemblyView extends VBox {
             }
         }
         traceItems.clear();
+        lastTraceFingerprint = Long.MIN_VALUE;
     }
 
     private void refreshScopeItems() {
@@ -299,12 +340,35 @@ public class AssemblyView extends VBox {
         activeScope = toSelect;
     }
 
+    private static long computeTaskListFingerprint(Collection<Task> tasks) {
+        if (tasks == null) {
+            return 0L;
+        }
+        long hash = 1469598103934665603L;
+        int count = 0;
+        for (Task t : tasks) {
+            if (t == null) {
+                continue;
+            }
+            count++;
+            hash ^= t.getId();
+            hash *= 1099511628211L;
+        }
+        hash ^= count;
+        return hash;
+    }
+
     public void update() {
+        if (!Platform.isFxApplicationThread()) {
+            Platform.runLater(this::update);
+            return;
+        }
+
         if (kernel != null && kernel.getAllTasks() != null) {
-            int currentTaskCount = kernel.getAllTasks().size();
-            if (currentTaskCount != lastKnownTaskCount) {
-                lastKnownTaskCount = currentTaskCount;
-                Platform.runLater(this::refreshScopeItems);
+            long taskFingerprint = computeTaskListFingerprint(kernel.getAllTasks());
+            if (taskFingerprint != lastTaskListFingerprint) {
+                lastTaskListFingerprint = taskFingerprint;
+                refreshScopeItems();
             }
         }
 
@@ -315,12 +379,14 @@ public class AssemblyView extends VBox {
 
         int targetPc = -1;
         Task targetTask = null;
+        RV32Cpu activeCpu = cpu;
         String statusText = "Idle";
         String statusStyle = "-fx-background-color: #f1f5f9; -fx-text-fill: #64748b; -fx-padding: 2 6 2 6; -fx-background-radius: 4;";
 
         // 1. Resolve Target State according to Active Scope
         if (activeScope.type == ScopeType.HART) {
             RV32Cpu targetCpu = (kernel != null) ? kernel.getCpu(activeScope.id) : cpu;
+            activeCpu = targetCpu;
             if (targetCpu != null) {
                 targetPc = targetCpu.getLastPC();
                 if (targetPc == -1) {
@@ -339,6 +405,7 @@ public class AssemblyView extends VBox {
             if (targetTask != null) {
                 RV32Cpu runningCpu = findCpuRunningTask(targetTask);
                 if (runningCpu != null) {
+                    activeCpu = runningCpu;
                     targetPc = runningCpu.getLastPC();
                     if (targetPc == -1) {
                         targetPc = runningCpu.getProgramCounter();
@@ -364,59 +431,74 @@ public class AssemblyView extends VBox {
             statusText = String.format("All Harts (%d Cores)", coreCount);
             statusStyle = "-fx-background-color: #ede9fe; -fx-text-fill: #6d28d9; -fx-padding: 2 6 2 6; -fx-background-radius: 4; -fx-font-weight: bold;";
             RV32Cpu bsp = (kernel != null) ? kernel.getCpu(0) : cpu;
+            activeCpu = bsp;
             if (bsp != null) {
                 targetPc = bsp.getLastPC();
-                if (targetPc == -1) targetPc = bsp.getProgramCounter();
+                if (targetPc == -1) {
+                    targetPc = bsp.getProgramCounter();
+                }
                 targetTask = bsp.getCurrentTask();
             }
         }
 
-        final int finalPc = targetPc;
-        final Task finalTask = targetTask;
-        final String finalStatusText = statusText;
-        final String finalStatusStyle = statusStyle;
+        if (!statusText.equals(lastStatusText)) {
+            lastStatusText = statusText;
+            taskLabel.setText(statusText);
+        }
+        if (!statusStyle.equals(lastStatusStyle)) {
+            lastStatusStyle = statusStyle;
+            taskLabel.setStyle(statusStyle);
+        }
 
-        Platform.runLater(() -> {
-            taskLabel.setText(finalStatusText);
-            taskLabel.setStyle(finalStatusStyle);
+        if (targetPc != currentPc) {
+            animationPreviousPc = currentPc;
+        }
+        currentPc = targetPc;
 
-            if (finalPc != currentPc) {
-                animationPreviousPc = currentPc;
+        // Rebuild disassembly only if PID changed
+        int targetPid = (targetTask != null) ? targetTask.getId() : 0;
+        boolean pidChanged = (cachedInstructionsPid != targetPid);
+        if (pidChanged) {
+            if (targetTask != null) {
+                rebuildFullList(targetTask);
+                cachedInstructionsPid = targetPid;
+            } else if (activeScope.type == ScopeType.HART) {
+                instructions.clear();
+                addressToIndexMap.clear();
+                instructions.add(new InstructionItem(0, 0, "No active task on this Hart", false));
+                cachedInstructionsPid = 0;
             }
-            currentPc = finalPc;
+        }
 
-            // Rebuild disassembly only if PID changed
-            int targetPid = (finalTask != null) ? finalTask.getId() : 0;
-            if (cachedInstructionsPid != targetPid) {
-                if (finalTask != null) {
-                    rebuildFullList(finalTask);
-                    cachedInstructionsPid = targetPid;
-                } else if (activeScope.type == ScopeType.HART) {
-                    instructions.clear();
-                    addressToIndexMap.clear();
-                    instructions.add(new InstructionItem(0, 0, "No active task on this Hart", false));
-                    cachedInstructionsPid = 0;
-                }
+        long currentCycleCount = (activeCpu != null) ? activeCpu.getCycleCount() : -1L;
+        boolean pcChanged = (targetPc != lastRenderedPc);
+        boolean cycleChanged = (currentCycleCount != lastRenderedCycleCount);
+
+        if (pidChanged || pcChanged || cycleChanged) {
+            lastRenderedPc = targetPc;
+            lastRenderedCycleCount = currentCycleCount;
+            if (!btnModeTrace.isSelected()) {
+                listView.refresh();
             }
+        }
 
-            listView.refresh();
-
-            // Auto-scroll to active PC if Follow PC is selected
-            if (chkFollowPc != null && chkFollowPc.isSelected() && !btnModeTrace.isSelected()) {
-                Integer index = addressToIndexMap.get(finalPc);
-                if (index != null) {
-                    listView.getSelectionModel().select(index.intValue());
-                    listView.scrollTo(Math.max(0, index.intValue() - 5));
-                } else {
-                    listView.getSelectionModel().clearSelection();
-                }
+        // Auto-scroll to active PC only when PC/PID changed or Follow PC was toggled on
+        if (chkFollowPc != null && chkFollowPc.isSelected() && !btnModeTrace.isSelected()
+                && (pcChanged || pidChanged || forceFollowScroll)) {
+            forceFollowScroll = false;
+            Integer index = addressToIndexMap.get(targetPc);
+            if (index != null) {
+                listView.getSelectionModel().select(index.intValue());
+                listView.scrollTo(Math.max(0, index.intValue() - 5));
+            } else {
+                listView.getSelectionModel().clearSelection();
             }
+        }
 
-            // Update Trace Log if Trace mode or Split mode is active
-            if (btnModeTrace.isSelected() || btnModeSplit.isSelected()) {
-                updateTraceLog();
-            }
-        });
+        // Update Trace Log if Trace mode or Split mode is active
+        if (isTraceModeActive()) {
+            updateTraceLog();
+        }
     }
 
     private Task findTask(int pid) {
@@ -438,7 +520,40 @@ public class AssemblyView extends VBox {
         return null;
     }
 
+    private long computeTraceFingerprint(boolean userOnly) {
+        long hash = 1469598103934665603L;
+        hash ^= (userOnly ? 1L : 0L);
+        hash *= 1099511628211L;
+        if (activeScope != null) {
+            hash ^= activeScope.type.ordinal();
+            hash *= 1099511628211L;
+            hash ^= activeScope.id;
+            hash *= 1099511628211L;
+        }
+        if (activeScope != null && (activeScope.type == ScopeType.ALL_HARTS || activeScope.type == ScopeType.TASK)
+                && kernel != null) {
+            for (int i = 0; i < kernel.getConfig().getCoreCount(); i++) {
+                hash ^= kernel.getCpu(i).getTraceBuffer().getHeadSequence();
+                hash *= 1099511628211L;
+            }
+        } else {
+            RV32Cpu targetCpu = (kernel != null && activeScope != null) ? kernel.getCpu(activeScope.id) : cpu;
+            if (targetCpu != null) {
+                hash ^= targetCpu.getTraceBuffer().getHeadSequence();
+                hash *= 1099511628211L;
+            }
+        }
+        return hash;
+    }
+
     private void updateTraceLog() {
+        boolean userOnly = (chkUserOnly != null && chkUserOnly.isSelected());
+        long traceFp = computeTraceFingerprint(userOnly);
+        if (traceFp == lastTraceFingerprint) {
+            return;
+        }
+        lastTraceFingerprint = traceFp;
+
         List<ExecutionTraceBuffer.TraceEvent> events = new ArrayList<>();
         int filterPid = (activeScope != null && activeScope.type == ScopeType.TASK) ? activeScope.id : -1;
         int filterHart = (activeScope != null && activeScope.type == ScopeType.HART) ? activeScope.id : -1;
@@ -466,7 +581,6 @@ public class AssemblyView extends VBox {
             }
         }
 
-        boolean userOnly = (chkUserOnly != null && chkUserOnly.isSelected());
         Task activeTask = (activeScope != null && activeScope.type == ScopeType.TASK) ? findTask(activeScope.id) : null;
         int textStart = (activeTask != null && activeTask.getProgramInfo() != null) ? activeTask.getProgramInfo().textStart : 0x80000000;
         int textSize = (activeTask != null && activeTask.getProgramInfo() != null) ? activeTask.getProgramInfo().textSize : 0x100000;
