@@ -30,7 +30,7 @@ flowchart TD
 ### Prerequisites
 
 - **JDK:** Java 17 or higher [Java JDK Download](https://www.azul.com/downloads/?package=jdk#zulu), [JDK Set Up](https://docs.oracle.com/cd/F74770_01/English/Installing/p6_eppm_install_config/89522.htm)
-- **Build Tool:** Gradle 8.x (using included `./gradlew`)
+- **Build Tool:** Gradle 8.0+ / 9.x (using included `./gradlew`, bundled with Gradle 9.5.0)
 
 ### Development Environment Options
 
@@ -208,8 +208,6 @@ The compiled plugin JAR will be produced at:
 
 ---
 
----
-
 ## 3. Writing Custom OS Modules
 
 ### A. Task Management (Custom Scheduler)
@@ -220,8 +218,8 @@ To create a custom process/task scheduler, extend [Scheduler.java](app/src/main/
 package com.custom.os;
 
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
 import java.util.PriorityQueue;
 
 import com.google.auto.service.AutoService;
@@ -270,7 +268,9 @@ public class CustomPriorityScheduler extends Scheduler {
 
     @Override
     public synchronized Collection<Task> getReadyTasks() {
-        return Collections.unmodifiableCollection(readyQueue);
+        // Return an immutable snapshot so GUI observers iterating on the FX thread
+        // cannot hit ConcurrentModificationException while CPU cores schedule tasks.
+        return List.copyOf(readyQueue);
     }
 
     @Override
@@ -341,6 +341,8 @@ To implement custom page eviction algorithms (e.g., FIFO, LRU, LFU, Second-Chanc
 ```java
 package com.custom.os;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.IntPredicate;
 
 import com.google.auto.service.AutoService;
@@ -349,7 +351,8 @@ import cse311.kernel.NonContiguous.paging.ReplacementPolicy;
 @AutoService(ReplacementPolicy.class)
 public class CustomLRUReplacementPolicy implements ReplacementPolicy {
 
-    private final long[] lastAccessTime = new long[1024];
+    // Dynamic map supports any configured RAM / frame count (e.g., 8 MB = 2,048 frames)
+    private final Map<Integer, Long> lastAccessTime = new HashMap<>();
     private long counter = 0;
 
     // Public no-arg constructor required for Java SPI
@@ -358,8 +361,8 @@ public class CustomLRUReplacementPolicy implements ReplacementPolicy {
 
     @Override
     public synchronized void onAccess(int frameIndex) {
-        if (frameIndex >= 0 && frameIndex < 1024) {
-            lastAccessTime[frameIndex] = ++counter;
+        if (frameIndex >= 0) {
+            lastAccessTime.put(frameIndex, ++counter);
         }
     }
 
@@ -370,9 +373,7 @@ public class CustomLRUReplacementPolicy implements ReplacementPolicy {
 
     @Override
     public synchronized void onUnmap(int frameIndex) {
-        if (frameIndex >= 0 && frameIndex < 1024) {
-            lastAccessTime[frameIndex] = 0;
-        }
+        lastAccessTime.remove(frameIndex);
     }
 
     @Override
@@ -380,10 +381,12 @@ public class CustomLRUReplacementPolicy implements ReplacementPolicy {
         int victimIndex = -1;
         long minTime = Long.MAX_VALUE;
 
-        for (int i = 0; i < 1024; i++) {
-            if (canEvict.test(i) && lastAccessTime[i] < minTime) {
-                minTime = lastAccessTime[i];
-                victimIndex = i;
+        for (Map.Entry<Integer, Long> entry : lastAccessTime.entrySet()) {
+            int frame = entry.getKey();
+            long timestamp = entry.getValue();
+            if (canEvict.test(frame) && timestamp < minTime) {
+                minTime = timestamp;
+                victimIndex = frame;
             }
         }
         return victimIndex;
@@ -481,9 +484,14 @@ boolean hasSched = manifest.hasScheduler();
 Scheduler customScheduler = PluginLoader.loadCustomScheduler(jarFile);
 kernel.setScheduler(customScheduler);
 
-// 3. Load custom memory allocator
+// 3. Load custom memory allocator (pause kernel during live hot-swap)
 AllocationStrategy customAllocator = PluginLoader.loadCustomAllocator(jarFile);
+boolean wasRunning = !kernel.isPaused();
+kernel.pause();
 ((ContiguousMemoryManager) kernel.getMemory()).setAllocationStrategy(customAllocator);
+if (wasRunning) {
+    kernel.resume();
+}
 
 // 4. Load custom page replacement policy
 ReplacementPolicy customPolicy = PluginLoader.loadCustomReplacementPolicy(jarFile);
@@ -494,7 +502,13 @@ for (int i = 0; i < pmm.getTotalFrames(); i++) {
         customPolicy.onMap(i);
     }
 }
+// setPager(...) automatically performs a cross-core TLB shootdown
+wasRunning = !kernel.isPaused();
+kernel.pause();
 pmm.setPager(new DemandPager(pmm, customPolicy));
+if (wasRunning) {
+    kernel.resume();
+}
 ```
 
 ---
@@ -506,7 +520,8 @@ pmm.setPager(new DemandPager(pmm, customPolicy));
   - For `Scheduler`: ensure `schedule()`, `addTask()`, `removeTask()`, `getReadyTasks()`, and `getStats()` are all implemented.
   - For `AllocationStrategy`: ensure `findRegion(holes, size)` handles empty hole lists safely.
   - For `ReplacementPolicy`: ensure `onAccess()`, `onMap()`, `onUnmap()`, and `pickVictim()` are implemented.
-- [ ] **Multi-Core Thread Safety:** Mark your scheduler or stateful methods as `synchronized` or use concurrent collections since multiple CPU cores access them concurrently.
+- [ ] **Multi-Core Thread Safety:** Mark your scheduler or stateful methods as `synchronized` or use concurrent collections since multiple CPU cores access them concurrently, and return a snapshot (e.g., `List.copyOf(readyQueue)`) from `getReadyTasks()` so GUI observers can iterate safely.
+- [ ] **Dynamic Frame Bounds:** For `ReplacementPolicy`, avoid hardcoding small fixed array sizes (e.g., `1024`)—use a `Map` or dynamically sized collection so your policy handles any configured RAM size (8 MB = 2,048 frames by default).
 - [ ] **SPI Registration:**
   - In `example-plugins/`: use `@AutoService(ExtensionPoint.class)`.
   - In standalone projects: verify `META-INF/services/<FullyQualifiedInterface>` exists and contains the exact class name.

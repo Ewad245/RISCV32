@@ -1,8 +1,8 @@
 package cse311.example;
 
 import java.util.Collection;
-import java.util.Collections;
 import java.util.Comparator;
+import java.util.List;
 import java.util.PriorityQueue;
 
 import com.google.auto.service.AutoService;
@@ -50,7 +50,7 @@ public class PrioritySchedulerExample extends Scheduler {
 
     @Override
     public synchronized Collection<Task> getReadyTasks() {
-        return Collections.unmodifiableCollection(readyQueue);
+        return List.copyOf(readyQueue);
     }
 
     @Override
